@@ -14,9 +14,9 @@ struct SessionSaveReclaimed {
 // eviction: freed capacity is not necessarily physical RAM returned by the allocator.
 // No allocation is needed here. Unknown telemetry / sizes cannot justify cache eviction.
 // Preserve every explicit pin and exactly the checkpoint the file would have selected.
-template<class Probe>
+template<class Probe, class Cache>
 SessionSaveReclaimed session_save_reclaim(std::vector<ConversationCheckpoint>& chain,
-                                        ConversationCache& cache, const SessionSaveLive& live,
+                                        Cache& cache, const SessionSaveLive& live,
                                         uint64_t floor, Probe available) {
     SessionSaveReclaimed out;
     const auto* selected = session_deepest_checkpoint(chain);

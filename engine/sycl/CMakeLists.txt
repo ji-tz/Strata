@@ -667,6 +667,11 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   target_compile_features(conversation_spill_test PRIVATE cxx_std_17)
   target_link_libraries(conversation_spill_test PRIVATE Threads::Threads)
   add_test(NAME conversation_spill_test COMMAND conversation_spill_test)
+  add_executable(qwen_cache_compat_test ${STRATA_ROOT}/src/program/qwen_cache_compat_test.cpp
+                 ${STRATA_ROOT}/src/core/conversation_file.cpp ${STRATA_ROOT}/src/core/conversation_memory.cpp)
+  target_include_directories(qwen_cache_compat_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${STRATA_ROOT}/include)
+  target_link_libraries(qwen_cache_compat_test PRIVATE Threads::Threads)
+  add_test(NAME qwen_cache_compat_test COMMAND qwen_cache_compat_test)
   add_executable(spec_admission_test ${STRATA_ROOT}/src/core/spec_admission_test.cpp ${STRATA_ROOT}/src/spec/draft_policy.cpp)
   target_include_directories(spec_admission_test PRIVATE ${STRATA_ROOT}/include)
   add_test(NAME spec_admission_default COMMAND ${CMAKE_COMMAND} -E env --unset=STRATA_SPEC_PROB_GATE $<TARGET_FILE:spec_admission_test>)

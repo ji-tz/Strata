@@ -84,6 +84,36 @@
 
 ---
 
+### NCX conversation cache
+
+NCX uses the unified session cache (UCE) whenever conversation caching is
+enabled. Existing launch commands work without a new flag. Set
+`--conversation-cache-mib 0` to keep only live prefix reuse, or
+`--conversation-spill-mib 0` to keep parked sessions in RAM only.
+`--conversation-cache-slots` limits resident snapshots. Each snapshot must
+fit the RAM budget along with its index. During a swap the incoming snapshot
+stays charged, so a small budget can prevent parking the outgoing session.
+
+The serve loop calls `NcxConversationCache` in `ncx_cache_compat.inc`.
+It reports compatible checkpoints to UCE, leaving at least one prompt
+token to process. UCE selects the longest prefix when the gain over the
+live session reaches `--conversation-cache-min-tokens`. It holds the
+snapshot until NCX validates the images and commits the switch.
+
+UCE backs up admitted snapshots asynchronously when SSD storage is
+enabled. Use a private `--conversation-spill-dir` because snapshots contain
+conversation data. The adapter reads and writes NCSPILL2 files and SPM2
+indexes. With `--conversation-spill-persist`, a matching model and
+configuration can reuse them after restart. Files from `--conversation-spill-peer` are read-only.
+
+With persistence active, UCE can write a snapshot directly to SSD when
+it exceeds the RAM budget or would leave too little free memory. The
+index must fit in the cache. Writing and restoring still need temporary
+RAM for the full payload plus 512 MiB of free memory. A direct write
+waits for SSD completion. At idle and exit, UCE skips a new write if
+estimated prompt processing time is at most 1.25 times the estimated
+write and read time.
+
 ## 11. Tier 2 Native Tekken (`131K / 262K+`) Tokenizer, `0`-VRAM `SAM` Drafter & Stage-1 Grammar Bitmask (`nemochonk_tekken.*`, `nemochonk_suffix_drafter.*`, `nemochonk_grammar_mask.*`)
 
 1. **First-Party C++20 Tekken BPE Tokenizer & Streaming UTF-8 Detokenizer (`TekkenTokenizer`, `Utf8StreamDetokenizer`, `TekkenChatFormatter`):**

@@ -86,7 +86,8 @@ struct NcxSpillWriter {
         return std::fwrite(&digest, 8, 1, file) == 1;
     }
 };
-static bool ncx_spill_write(const std::string& dir, const NcxParkedConv& p, uint64_t config) {
+static bool ncx_spill_write(const std::string& dir, const NcxParkedConv& p, uint64_t config,
+                            const uint8_t* packed = nullptr, size_t kv = 0, size_t stride = 0) {
     const std::string path = dir + "/conv-" + std::to_string(ncx_spill_key(p.toks, p.imgs)) + ".bin";
     const std::string tmp = path + ".tmp";
     FILE* fp = std::fopen(tmp.c_str(), "wb");
@@ -103,12 +104,13 @@ static bool ncx_spill_write(const std::string& dir, const NcxParkedConv& p, uint
     ok = ok && w.word(p.ckpts.size());
     for (const auto& c : p.ckpts) {
         ok = ok && w.word(c.toks.size()) && w.bytes(c.toks.data(), c.toks.size() * 4)
-             && w.vector(c.blob) && w.word(c.imgs.size());
+             && (packed ? w.word(stride) && w.bytes(packed + kv + (&c - p.ckpts.data()) * stride, stride)
+                        : w.vector(c.blob)) && w.word(c.imgs.size());
         for (const auto& im : c.imgs) ok = ok && w.word(im.hash) && w.word(im.bytes) && w.integer(im.n_tokens);
         ok = ok && w.word(c.mtp_ok ? 1 : 0) && w.word(c.hprev.size())
              && w.bytes(c.hprev.data(), c.hprev.size() * 2);
     }
-    ok = ok && w.vector(p.dsa_kv) && w.vector(p.mtp_ring) && w.finish();
+    ok = ok && (packed ? w.word(kv) && w.bytes(packed, kv) : w.vector(p.dsa_kv)) && w.vector(p.mtp_ring) && w.finish();
     if (std::fclose(fp) != 0) ok = false;
     if (!ok) { std::remove(tmp.c_str()); return false; }
     std::error_code ec; std::filesystem::rename(tmp, path, ec);
@@ -160,7 +162,8 @@ struct NcxSpillReader {
     }
 };
 static bool ncx_spill_load(const std::string& path, NcxParkedConv& p, const NcxSpillLayout& layout,
-                           uint64_t fingerprint, uint64_t& file_bytes, bool meta) {
+                           uint64_t fingerprint, uint64_t& file_bytes, bool meta,
+                           uint8_t* packed = nullptr, size_t capacity = 0) {
     NcxSpillReader r(path);
     uint64_t v;
     if (meta) {
@@ -176,12 +179,16 @@ static bool ncx_spill_load(const std::string& path, NcxParkedConv& p, const NcxS
     if (!r.array(p.toks, p.saved_len) || p.toks.size() != (size_t)p.saved_len ||
         !r.images(p.imgs, p.toks.size()) || !r.word(v) || !v || v > (size_t)layout.max_ckpts + 1 || v > r.left / 16) return false;
     const size_t blob = layout.blob, kv = layout.kv_per_token * p.saved_len;
+    if (packed && (meta || kv > capacity || !blob || v > (capacity - kv) / blob ||
+                   kv + v * blob != capacity)) return false;
     bool mtp = false;
     p.ckpts.resize(v);
     for (auto& c : p.ckpts) {
         if (!r.array(c.toks, p.saved_len) || c.toks.empty() ||
             !std::equal(c.toks.begin(), c.toks.end(), p.toks.begin())) return false;
-        if (!meta && (!r.array(c.blob, blob) || c.blob.size() != blob)) return false;
+        if (packed) {
+            if (!r.word(v) || v != blob || !r.bytes(packed + kv + (&c - p.ckpts.data()) * blob, blob)) return false;
+        } else if (!meta && (!r.array(c.blob, blob) || c.blob.size() != blob)) return false;
         if (!r.images(c.imgs, p.imgs.size()) || !ncx_imgs_match_live(c.imgs, p.imgs)) return false;
         if (meta) continue;
         if (!r.word(v) || v > 1 || !r.array(c.hprev, layout.hidden)) return false;
@@ -192,8 +199,10 @@ static bool ncx_spill_load(const std::string& path, NcxParkedConv& p, const NcxS
     if (!meta) {
         const size_t ring = mtp ? layout.ring : 0;
         if (mtp && (!ring || p.mtp_w != layout.mtp_width || p.mtp_mpos != p.saved_len - 1)) return false;
-        if (!r.array(p.dsa_kv, kv) || p.dsa_kv.size() != kv ||
-            !r.array(p.mtp_ring, ring) || p.mtp_ring.size() != ring) return false;
+        if (packed) {
+            if (!r.word(v) || v != kv || !r.bytes(packed, kv)) return false;
+        } else if (!r.array(p.dsa_kv, kv) || p.dsa_kv.size() != kv) return false;
+        if (!r.array(p.mtp_ring, ring) || p.mtp_ring.size() != ring) return false;
     }
     return r.finish();
 }
@@ -224,5 +233,15 @@ static bool ncx_spill_meta_write(const std::string& bin_path, const NcxParkedCon
     if (std::fclose(fp2) != 0 || !ok) { std::remove(t.c_str()); return false; }
     std::error_code ec; std::filesystem::rename(t, m, ec);
     if (ec) { std::remove(t.c_str()); return false; }
+    return true;
+}
+
+// Copy GDP directly into the UCE reservation. Only checkpoint metadata and
+// bounded MTP state remain in the searchable RAM index.
+static bool ncx_append_checkpoint(NcxParkedConv& p, const NcxCkpt& c, uint8_t* dst,
+                                  size_t count, size_t stride) {
+    if (p.ckpts.size() >= count || c.blob.size() != stride) return false;
+    std::memcpy(dst + p.ckpts.size() * stride, c.blob.data(), stride);
+    p.ckpts.push_back({c.toks, {}, c.imgs, c.used, c.mtp_ok, c.hprev});
     return true;
 }

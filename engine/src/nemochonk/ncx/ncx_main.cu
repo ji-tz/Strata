@@ -42,7 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include "strata/core/spill_common.hpp"
+#include "strata/core/unified_session_cache.hpp"
 #define XXH_STATIC_LINKING_ONLY
 #include "xxhash.h"
 #undef XXH_STATIC_LINKING_ONLY
@@ -5817,6 +5817,7 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-slots") conv_cache_slots_arg = std::atoi(nx().c_str());
         else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
         else if (a == "--conversation-spill-dir") conv_spill_dir_arg = nx();
+        else if (a == "--conversation-cache-uce") continue; // accepted for pilot command lines
         else if (a == "--conversation-spill-persist") spill_persist = true;
         else if (a == "--conversation-spill-mib" || a == "--conversation-spill-idle-s" || a == "--session-min-free-mib") {
             const auto value = nx();
