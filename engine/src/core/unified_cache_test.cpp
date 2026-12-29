@@ -147,6 +147,7 @@ static void managed_sessions(const fs::path& root) {
     }
 }
 
+
 static void direct_sessions(const fs::path& root) {
     using namespace strata::core;
     using Sessions = UnifiedSessionCache<int, int>;
@@ -155,7 +156,7 @@ static void direct_sessions(const fs::path& root) {
     SessionCacheOptions options{1, root.string(), 6, 0};
     Sessions::Tokens ids(1025, 1);
     size_t bytes = 0;
-    int captures = 0;
+    int captures = 0, mapped_saves = 0, mapped_restores = 0;
     Sessions::Callbacks cb;
     cb.key = [](auto) { return Sessions::Key{}; };
     auto live = [&] { return Sessions::View{&ids, ids.front()}; };
@@ -163,13 +164,38 @@ static void direct_sessions(const fs::path& root) {
     cb.size = [&](auto v) { return Sessions::Size{bytes, 0, {uint64_t(v.state)}}; };
     cb.capture = [&](auto v, uint8_t* dst) {
         ++captures;
-        std::fill_n(dst, bytes, v.state);
+        // A backend may hand back finished parts of a mapping while it writes the rest.
+        const size_t half = bytes / 2;
+        std::fill_n(dst, half, v.state);
+        if (v.mapped) { ++mapped_saves; settle_mapping(dst, half, true); }
+        std::fill_n(dst + half, bytes - half, v.state);
+        if (v.mapped) settle_mapping(dst + half, bytes - half, true);
         return v.state != 3;
     };
     cb.restore = [&](auto v, const uint8_t* src) {
+        if (v.mapped) { ++mapped_restores; settle_mapping(src, bytes / 2, false); }
         CHECK(std::all_of(src, src + bytes, [&](auto x) { return x == v.state; }));
         ids = *v.ids;
     };
+    // RFC #11744: switch away from a 217K-token chat and restore it from
+    // SSD. Scale the payload down to 5 MiB against a 4 MiB RAM limit, then
+    // cross the 64 MiB part that checksum() releases at a time, with a tail.
+    for (size_t payload : {size_t(5) << 20, (size_t(65) << 20) + 17}) {
+        SessionCacheOptions small_ram{4, (root / "long-chat").string(), 192, 0};
+        free_bytes = 32 << 20;
+        bytes = payload;
+        mapped_saves = mapped_restores = 0;
+        Sessions sessions(small_ram, {1, 2}, cb, 1024, probe);
+        ids.assign(217000, 1);
+        CHECK(sessions.put(live()) && sessions.resident() < bytes);
+        ids.assign(1025, 2);
+        CHECK(sessions.get(1, live()));
+        CHECK(ids == Sessions::Tokens(217000, 1));
+        CHECK(sessions.get(2, live()));
+        CHECK(ids == Sessions::Tokens(1025, 2));
+        CHECK(mapped_saves >= 2 && mapped_restores == 2);
+        sessions.clear();
+    }
     for (bytes = 512 << 10; bytes <= (2 << 20); bytes *= 4) {
         free_bytes = bytes < (1 << 20) ? 16384 : 4 << 20;
         Sessions sessions(options, {1, 2}, cb, 1024, probe);
@@ -397,7 +423,15 @@ static void registered_types(const fs::path& root) {
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && (argc != 2 || std::string(argv[1]) != "--direct-sessions")) return 2;
+    auto root = fs::temp_directory_path() / ("unified-test-" + std::to_string(std::random_device{}()));
+    CHECK(fs::create_directory(root));
+    if (argc == 2) {
+        direct_sessions(root);
+        fs::remove_all(root);
+        return 0;
+    }
     session_policy();
     Store::Handle held;
     {
@@ -419,8 +453,6 @@ int main() {
     // The writer shares the RAM allocation. SnapshotStore alone decides
     // what fits, including its 1 MiB transient reservation.
     using namespace strata::core;
-    auto root = fs::temp_directory_path() / ("unified-test-" + std::to_string(std::random_device{}()));
-    CHECK(fs::create_directory(root));
     managed_sessions(root);
     direct_sessions(root);
     for (size_t capacity : {0, 1, 2}) {
@@ -466,8 +498,8 @@ int main() {
         CHECK(!store.size() && !store.resident());
         CHECK(put(store, 4, 4)); // teardown drains an outstanding write
     }
-    CHECK(fs::is_empty(root / "format-21"));
-    fs::remove(root / "format-21");
+    CHECK(fs::is_empty(root / ("format-" + std::to_string(SessionImageProvider::format_id))));
+    fs::remove(root / ("format-" + std::to_string(SessionImageProvider::format_id)));
     {
         auto a = root / "a", b = root / "b";
         std::ofstream(a) << "test weights";
