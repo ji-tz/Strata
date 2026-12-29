@@ -80,13 +80,8 @@ public:
         };
         cb.match = [](View v, const Request& r) {
             if (!v.state->saved_len) return r.current;
-            size_t longest = 0;
-            for (const auto& c : v.state->ckpts) {
-                const size_t n = c.toks.size();
-                if (n > longest && n < r.ids.size() && ncx_lcp(c.toks, r.ids, n) == n &&
-                    ncx_imgs_prefix_match(c.imgs, r.hashes, r.sizes)) longest = n;
-            }
-            return longest;
+            const auto* best = ncx_best_checkpoint(v.state->ckpts, r.ids, r.hashes, r.sizes);
+            return best ? best->toks.size() : size_t{0};
         };
         cb.size = [&e, &live, &cks, row, gdp](View v) {
             const auto& p = *v.state;
@@ -112,8 +107,11 @@ public:
             return Sessions::Size{row * v.ids->size() + gdp * count, metadata,
                 {row, uint64_t(e.kv_type), uint64_t(p.saved_len), uint64_t(p.mtp_w), uint64_t(gdp), uint64_t(count)}};
         };
-        cb.capture = [&e, &live, &cks, &live_prompt_len](View v, uint8_t* kv) {
+        cb.capture = [&e, &live, &cks, &live_prompt_len, gdp](View v, uint8_t* kv) {
             auto& p = *v.state;
+            if (e.pos <= 0 || size_t(e.pos) != v.ids->size()) return false;
+            for (const auto& c : cks)
+                if (c.blob.size() != gdp && ncx_ckpt_parks(c, e.pos, live, p.imgs)) return false;
             p.ckpts.reserve(cks.size() + 1);
             const auto images = p.imgs; // ncx_park_save assigns p.imgs
             ncx_park_save(e, p, live, images, cks, kv, v.mapped);
@@ -130,8 +128,11 @@ public:
                 }
                 blob += gdp;
             }
-            for (const auto& c : resumed)
-                if (c.toks.size() == v.matched) restored = ncx_park_restore(e, *v.state, c, restored_bytes, kv, v.mapped);
+            for (const auto& c : resumed) {
+                if (c.toks.size() != v.matched) continue;
+                restored = ncx_park_restore(e, *v.state, c, restored_bytes, kv, v.mapped);
+                break;
+            }
         };
         strata::core::SessionFileIdentity identity;
         identity.model = std::hash<std::string>{}(e.pack.path) ^ e.pack.size;
@@ -156,7 +157,7 @@ public:
                     !ar.number(p.mtp_ring_max) || !ar.number(p.mtp_w)) return false;
                 // An empty window (mpos_lo == mpos: a stop in the middle of a long read) has no written cells.
                 if (p.mtp_w && (!ring || p.mtp_w != width || p.mtp_mpos != p.saved_len - 1 ||
-                    p.mtp_mpos_lo < 0 || p.mtp_mpos_lo > p.mtp_mpos ||
+                    p.mtp_ring_max < 0 || p.mtp_mpos_lo < 0 || p.mtp_mpos_lo > p.mtp_mpos ||
                     (p.mtp_ring_max < p.mtp_mpos && p.mtp_mpos_lo != p.mtp_mpos) || p.mtp_ring_max > limit)) return false;
                 if (!ar.array(p.toks, ids.size()) || p.toks != ids ||
                     !ar.array(p.mtp_ring, p.mtp_w ? ring : 0)) return false;
@@ -174,7 +175,7 @@ public:
                 };
                 if (!images(p.imgs, p.toks)) return false;
                 uint64_t count = p.ckpts.size();
-                if (!ar.number(count) || !count || count > ar.left() / 12) return false;
+                if (!ar.number(count) || !count || count > ids.size() || count > ar.left() / sizeof(NcxCkpt)) return false;
                 if (ar.reading()) p.ckpts.resize(count);
                 bool end = false;
                 for (auto& c : p.ckpts) {

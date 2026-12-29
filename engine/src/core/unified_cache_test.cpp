@@ -1,4 +1,5 @@
 #include "strata/core/unified_session_cache.hpp"
+#include "../nemochonk/ncx/ncx_checkpoint.hpp"
 #include <stdexcept>
 #ifdef __linux__
 #include <sys/wait.h>
@@ -147,6 +148,29 @@ static void managed_sessions(const fs::path& root) {
     }
 }
 
+// RFC #11744: identical image placeholders must not hide a replaced picture.
+static void ncx_picture_replacement() {
+    std::vector<int> ids(45000, 42);
+    std::vector<uint64_t> hashes{11, 22, 33, 44, 55, 66, 77};
+    std::vector<uint64_t> sizes(7, 8192);
+    std::vector<NcxCkpt> checkpoints;
+    for (size_t n : {44978, 28672, 32768}) {
+        auto& c = checkpoints.emplace_back();
+        c.toks.assign(ids.begin(), ids.begin() + n);
+        const size_t count = n == 44978 ? 7 : n == 28672 ? 1 : 2;
+        for (size_t i = 0; i < count; ++i)
+            c.imgs.push_back({hashes[i], sizes[i], 256});
+    }
+    auto resume = [&] {
+        const auto* best = ncx_best_checkpoint(checkpoints, ids, hashes, sizes);
+        return best ? best->toks.size() : size_t{0};
+    };
+    CHECK(resume() == 44978);
+    hashes[1] = 222;  // Same byte count, same token count, different contents.
+    CHECK(resume() == 28672);
+    hashes[0] = 111;
+    CHECK(resume() == 0);
+}
 
 static void direct_sessions(const fs::path& root) {
     using namespace strata::core;
@@ -454,6 +478,7 @@ int main(int argc, char** argv) {
     // what fits, including its 1 MiB transient reservation.
     using namespace strata::core;
     managed_sessions(root);
+    ncx_picture_replacement();
     direct_sessions(root);
     for (size_t capacity : {0, 1, 2}) {
         SessionSnapshots snapshots({1, 2});

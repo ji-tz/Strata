@@ -17,11 +17,7 @@
 // logits). Every checkpoint is also validated against the tokens that currently occupy the live KV, because a later request that
 // diverged overwrote the KV beyond its common prefix.
 
-struct NcxImgSig {
-    uint64_t hash = 0;
-    uint64_t bytes = 0;
-    int n_tokens = 0;
-};
+#include "ncx_checkpoint.hpp"
 
 static bool ncx_hash_file(const std::string& path, uint64_t& hash_out, uint64_t& bytes_out) {
     std::FILE* fp = std::fopen(path.c_str(), "rb");
@@ -43,14 +39,6 @@ static bool ncx_hash_file(const std::string& path, uint64_t& hash_out, uint64_t&
     return true;
 }
 
-static bool ncx_imgs_prefix_match(const std::vector<NcxImgSig>& c_imgs, const std::vector<uint64_t>& req_h, const std::vector<uint64_t>& req_b) {
-    if (c_imgs.size() > req_h.size()) return false;
-    for (size_t i = 0; i < c_imgs.size(); ++i) {
-        if (c_imgs[i].hash != req_h[i] || c_imgs[i].bytes != req_b[i]) return false;
-    }
-    return true;
-}
-
 static bool ncx_imgs_match_live(const std::vector<NcxImgSig>& c_imgs, const std::vector<NcxImgSig>& live_imgs) {
     if (c_imgs.size() > live_imgs.size()) return false;
     for (size_t i = 0; i < c_imgs.size(); ++i) {
@@ -59,16 +47,6 @@ static bool ncx_imgs_match_live(const std::vector<NcxImgSig>& c_imgs, const std:
     return true;
 }
 
-struct NcxCkpt {
-    std::vector<int> toks;      // tokens covered by the state (size == pos)
-    std::vector<uint8_t> blob;  // per GDP layer: q_conv, k_conv, v_conv, ssm
-    std::vector<NcxImgSig> imgs;  // complete images whose [IMG] placeholders lie inside toks
-    uint64_t used = 0;
-    // MTP drafter state (sp-draft): its K/V cells are positional like the trunk KV (cell j = token j+1 paired with the hidden of j), so a
-    // checkpoint only needs the hidden of its last token. mtp_ok == the MTP cells cover exactly [0, toks.size()-1) when it was saved.
-    bool mtp_ok = false;
-    std::vector<uint16_t> hprev;
-};
 
 static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
 
@@ -114,12 +92,6 @@ static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
     e.pos = (int)c.toks.size();
 }
 
-static size_t ncx_lcp(const std::vector<int>& a, const std::vector<int>& b, size_t lim) {
-    size_t n = std::min(std::min(a.size(), b.size()), lim), i = 0;
-    while (i < n && a[i] == b[i]) ++i;
-    return i;
-}
-
 // Opt-in host-RAM conversation parking (--conversation-cache-mib): snapshots all live GDP recurrent checkpoints
 // (NcxCkpt) and the 8 DSA attention KV layers [0, saved_len) + Fast Partial-MTP INT8 ring so switching chats
 // restores any matching checkpoint prefix over PCIe instead of re-prefilling from token 0.
@@ -148,29 +120,6 @@ static size_t ncx_dsa_kv_layer_bytes(const Engine& e, int len) {
 static size_t ncx_mtp_ring_bytes(const Engine& e) {
     if (!e.mtp.loaded || !e.mtp.kc_i8 || e.mtp.W_mtp <= 0) return 0;
     return (size_t)e.mtp.W_mtp * ((size_t)ATT_HD * 2 + 8);
-}
-
-static size_t ncx_park_need_bytes(const Engine& e, int len, const std::vector<int>& live, const std::vector<NcxImgSig>& live_imgs,
-                                  const std::vector<NcxCkpt>& cks) {
-    size_t n_dsa = 0;
-    for (const auto& l : e.L) if (l.mixer == 2) ++n_dsa;
-    size_t bytes = n_dsa * ncx_dsa_kv_layer_bytes(e, len) + (size_t)len * sizeof(int);
-    bool has_end = false;
-    bool need_mtp = false;
-    for (const auto& c : cks) {
-        if (c.toks.size() < 16 || c.toks.size() > (size_t)len) continue;
-        if (ncx_lcp(c.toks, live, c.toks.size()) < c.toks.size() || !ncx_imgs_match_live(c.imgs, live_imgs)) continue;
-        bytes += c.blob.size() + c.hprev.size() * 2 + c.toks.size() * sizeof(int);
-        if (c.toks.size() == (size_t)len) has_end = true;
-        if (c.mtp_ok) need_mtp = true;
-    }
-    const bool mtp_valid = e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1;
-    if (!has_end) {
-        bytes += ncx_ckpt_layer_bytes() * 32 + (size_t)len * sizeof(int);
-        if (mtp_valid) { need_mtp = true; bytes += (size_t)H * 2; }
-    }
-    if (mtp_valid && need_mtp) bytes += ncx_mtp_ring_bytes(e);
-    return bytes;
 }
 
 // Checkpoints of the live conversation that a snapshot of its first `len` tokens keeps.
@@ -742,13 +691,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
         }
         if (prefix_cache) {
-            for (auto& c : cks) {
-                const size_t pc = c.toks.size();
-                if (pc >= ids.size()) continue;
-                if (ncx_lcp(c.toks, ids, pc) < pc) continue;
-                if (!ncx_imgs_prefix_match(c.imgs, req_img_h, req_img_b)) continue;
-                if (!best || pc > best->toks.size()) best = &c;
-            }
+            best = ncx_best_checkpoint(cks, ids, req_img_h, req_img_b);
 #if __cplusplus >= 202002L
             if (sessions) {
                 incoming = sessions->select(ids, req_img_h, req_img_b, best);

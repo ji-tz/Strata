@@ -508,6 +508,7 @@ bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& 
             return false;
         }
     }
+    deferred_pack.clear();
     return true;
 }
 

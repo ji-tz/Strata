@@ -118,7 +118,9 @@ the KV payload exceeds the RAM budget. The older `--conversation-cache-dir` and
 `--conversation-cache-disk-mib` pair still selects the temporary pilot
 path when used alone.
 
-SnapshotStore keeps files under `format-21/fp-<fingerprint>`. It can clean
+SnapshotStore keeps files under `format-22/fp-<fingerprint>`. The payload
+checksum changed, so sessions in `format-21` need a fresh prefill.
+SnapshotStore can clean
 unused folders for other models. Model identity samples the size and first
 and last MiB of each input in role order. The configuration includes the
 engine version reported by `--version`. Changing that version prevents
@@ -209,10 +211,12 @@ for example `--conversation-cache-mib 4096`. The slot count and minimum
 token count apply to RAM parking. A checkpoint wins when it matches
 more tokens than the live checkpoint and its pictures match.
 
-NCX writes DSA KV rows into a shared buffer or a mapped file.
-Persistent snapshots also include GDP checkpoints, image signatures,
-previous hidden state and the MTP ring. These count against the RAM
-budget when indexed. The selected buffer stays pinned through the GPU copy.
+NCX writes DSA KV rows followed by GDP checkpoint data into a shared
+buffer or a mapped file. For sessions on SSD, only the index stays in RAM.
+It includes checkpoint tokens, image signatures, previous hidden state
+and the MTP ring. On restore, NCX copies GDP data through the selected
+checkpoint into the live session. It releases mapped KV pages as each
+layer finishes copying.
 
 Before changing defaults, compare text and image outputs, partial checkpoint
 hits and MTP wraparound against the original RAM path on hardware.
