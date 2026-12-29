@@ -469,15 +469,26 @@ struct NcxVisionImpl {
 NcxVision::NcxVision() {}
 NcxVision::~NcxVision() {}
 
-bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& err) {
+static bool open_vision_pack(ncx::Pack& pk, const std::string& path, std::string& err) {
     err.clear();
-    impl.reset(new NcxVisionImpl());
+    if (!pk.open(path, err)) return false;
+    if (pk.find("vision_encoder.patch_conv.weight")) return true;
+    err = "not a Vision pack (no vision_encoder.patch_conv.weight): " + path;
+    return false;
+}
+
+bool NcxVision::defer(const std::string& vision_pack, std::string& err) {
     ncx::Pack pk;
-    if (!pk.open(vision_pack, err)) return false;
-    if (!pk.find("vision_encoder.patch_conv.weight")) {
-        err = "not a Vision pack (no vision_encoder.patch_conv.weight): " + vision_pack;
-        return false;
-    }
+    if (!open_vision_pack(pk, vision_pack, err)) return false;
+    impl.reset();
+    deferred_pack = vision_pack;
+    return true;
+}
+
+bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& err) {
+    ncx::Pack pk;
+    if (!open_vision_pack(pk, vision_pack, err)) return false;
+    impl.reset(new NcxVisionImpl());
     impl->gpu = use_gpu;
     if (use_gpu) {
         impl->g.reset(new GpuVision());
@@ -502,12 +513,13 @@ bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& 
 
 bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& out, int& grid_h, int& grid_w, std::string& err) {
     err.clear();
-    if (!impl) {
-        err = "vision encoder not loaded";
-        return false;
-    }
     if (h <= 0 || w <= 0 || h % 28 || w % 28) {
         err = "image size must be a positive multiple of 28 (got " + std::to_string(h) + "x" + std::to_string(w) + ")";
+        return false;
+    }
+    if (!impl && !deferred_pack.empty() && !load(deferred_pack, false, err)) return false;
+    if (!impl) {
+        err = "vision encoder not loaded";
         return false;
     }
     grid_h = h / 28, grid_w = w / 28;

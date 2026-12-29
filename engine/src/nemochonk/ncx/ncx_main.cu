@@ -5973,7 +5973,9 @@ int main(int argc, char** argv) {
             size_t vf0 = 0, vt0 = 0, vf1 = 0, vt1 = 0;
             ncx_mem_info(&vf0, &vt0);
             const double tl = now_s();
-            if (!vision_enc.load(vision_pack, vision_gpu, verr)) { std::fprintf(stderr, "vision load: %s\n", verr.c_str()); return 1; }
+            // Serving text only must not hold the CPU encoder's weights in RAM.
+            const bool defer = cmd == "serve" && !vision_gpu;
+            if (!(defer ? vision_enc.defer(vision_pack, verr) : vision_enc.load(vision_pack, vision_gpu, verr))) { std::fprintf(stderr, "vision load: %s\n", verr.c_str()); return 1; }
             vision_load_s = now_s() - tl;
             ncx_mem_info(&vf1, &vt1);
             if (vision_enc.on_gpu()) {
@@ -5983,7 +5985,9 @@ int main(int argc, char** argv) {
             } else {
                 e.vision_loaded_cpu = true;
             }
-            if (cmd == "serve")
+            if (defer)
+                std::fprintf(stderr, "[ncx] vision encoder on CPU: loads with the first picture\n");
+            else if (cmd == "serve")
                 std::fprintf(stderr, "[ncx] vision encoder on %s: VRAM %.2f GiB, RAM %.2f GiB (%.1fs)\n", vision_enc.on_gpu() ? "GPU" : "CPU", vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, vision_load_s);
         } else if (!vision_pack.empty() && vision_gpu) {
             e.vision_gib_plan = 1.9;

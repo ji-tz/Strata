@@ -43,6 +43,8 @@ struct NcxVision {
     bool allow_tf32 = false;
 
     bool load(const std::string& vision_pack, bool use_gpu, std::string& err);
+    // CPU path: check the pack now, load its weights (1.75 GiB of RAM) with the first encode().
+    bool defer(const std::string& vision_pack, std::string& err);
     // rgb_chw_normalized: [3, h, w] float, already normalised; h, w multiples of 28.
     // out_bf16: n_tokens*3072 bf16 bit patterns; grid_h = h/28, grid_w = w/28 (merged grid).
     bool encode(const float* rgb_chw_normalized, int h, int w, std::vector<uint16_t>& out_bf16, int& grid_h, int& grid_w,
@@ -54,6 +56,7 @@ struct NcxVision {
     double last_ms[4] = {0, 0, 0, 0};
 
     std::unique_ptr<NcxVisionImpl> impl;
+    std::string deferred_pack;
 };
 
 // Owner rule: GPU when the device has >= 24 GB (cards sold as 24 GB report ~23.5 GiB, so the cut is 22 GiB) or is an
